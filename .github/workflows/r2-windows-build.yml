@@ -1,0 +1,82 @@
+name: R2 Windows executable
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [codex/r2-persistent-upload]
+    paths-ignore:
+      - 'docs/**'
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Build embedded WebUI
+        run: |
+          npm ci
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm run build
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+      - name: Build Windows executable
+        run: cargo build --release --locked -p biliup-cli --bin biliup --target x86_64-pc-windows-msvc
+      - name: Verify executable and durable queue across processes
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path target/x86_64-pc-windows-msvc/release/biliup.exe).Path
+          & $exe --version
+          if ($LASTEXITCODE) { throw 'Version check failed' }
+          & $exe r2-upload --help
+          if ($LASTEXITCODE) { throw 'R2 help check failed' }
+          $testDir = Join-Path $env:RUNNER_TEMP 'r2-smoke'
+          New-Item -ItemType Directory -Force $testDir | Out-Null
+          $video = Join-Path $testDir 'video.mp4'
+          $database = Join-Path $testDir 'queue.sqlite3'
+          [IO.File]::WriteAllBytes($video, [byte[]](1, 2, 3, 4))
+          & $exe r2-upload $video --database $database --endpoint https://example.invalid --bucket smoke --prefix windows --enqueue-only
+          if ($LASTEXITCODE) { throw 'Enqueue failed' }
+          $status = & $exe r2-upload --database $database --status
+          if ($LASTEXITCODE) { throw 'Status in a new process failed' }
+          $status | Write-Output
+          $task = $status | Where-Object { $_ -match '^\{' } | ConvertFrom-Json
+          $savedSource = $task.source -replace '^\\\\\?\\', ''
+          if ($task.state -ne 'pending' -or $savedSource -ne $video -or $task.key -ne 'windows/video.mp4') {
+            throw 'Persistent task did not survive a process restart'
+          }
+      - name: Fetch verified render fonts
+        shell: bash
+        run: |
+          dir=crates/biliup-cli/assets/render-tools/fonts
+          mkdir -p "$dir"
+          curl -fsSL --retry 3 -o "$dir/NotoSansSC-Regular.otf" 'https://raw.githubusercontent.com/notofonts/noto-cjk/f8d157532fbfaeda587e826d4cd5b21a49186f7c/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf'
+          echo "2c76254f6fc379fddfce0a7e84fb5385bb135d3e399294f6eeb6680d0365b74b  $dir/NotoSansSC-Regular.otf" | sha256sum -c -
+          curl -fsSL --retry 3 -o "$dir/NotoEmoji.ttf" 'https://raw.githubusercontent.com/google/fonts/47d54ca1ebb14fd864695f1d39dc734f39017c33/ofl/notoemoji/NotoEmoji%5Bwght%5D.ttf'
+          echo "de6c18832938afc99caf132b39d6a30a19bac7f2e812e28db2535b4608d27551  $dir/NotoEmoji.ttf" | sha256sum -c -
+      - name: Package executable and usage guide
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist/r2-windows-x64 | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/biliup.exe dist/r2-windows-x64/
+          Copy-Item -Recurse crates/biliup-cli/assets/render-tools dist/r2-windows-x64/render-tools
+          Copy-Item docs/content/docs/tutorials/r2-upload.md dist/r2-windows-x64/R2-README.md
+          Copy-Item LICENSE* dist/r2-windows-x64/
+          @{ commit = $env:GITHUB_SHA; target = 'x86_64-pc-windows-msvc'; run = "https://github.com/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID" } | ConvertTo-Json | Set-Content -Encoding utf8 dist/r2-windows-x64/build-info.json
+          $hash = (Get-FileHash dist/r2-windows-x64/biliup.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  biliup.exe" | Set-Content -Encoding ascii dist/r2-windows-x64/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: biliup-r2-windows-x64
+          path: dist/r2-windows-x64/
+          if-no-files-found: error
+          retention-days: 14

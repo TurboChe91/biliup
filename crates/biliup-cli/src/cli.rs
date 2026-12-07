@@ -41,6 +41,8 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Commands {
+    /// 上传本地视频到 Cloudflare R2，支持持久化队列与跨重启补传
+    R2Upload(crate::r2::cli::R2Args),
     /// 登录B站并保存登录信息
     Login,
     /// 手动验证并刷新登录信息

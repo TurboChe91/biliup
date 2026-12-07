@@ -198,6 +198,11 @@ pub async fn open_session(
 /// 活跃后台任务返回 `Busy`，避免任务完成时写回已删除的场次。
 pub async fn delete_session(pool: &ConnectionPool, id: i64) -> sqlx::Result<DeleteSessionOutcome> {
     let _lifecycle = super::retention::MEDIA_LIFECYCLE.read().await;
+    let protected:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM r2_upload_tasks WHERE session_id=?1 AND state NOT IN ('succeeded','cancelled')) OR EXISTS(SELECT 1 FROM r2_segment_handovers WHERE session_id=?1 AND state NOT IN ('enqueued','ignored')) OR EXISTS(SELECT 1 FROM r2_recording_intents i JOIN segments g ON g.session_id=i.session_id LEFT JOIN r2_segment_handovers h ON h.segment_id=g.id WHERE i.session_id=?1 AND h.segment_id IS NULL)").bind(id).fetch_one(pool).await?;
+    if protected {
+        return Ok(DeleteSessionOutcome::Busy);
+    }
+
     if sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT 1 FROM session_group_members WHERE source_session_id=?)",
     )

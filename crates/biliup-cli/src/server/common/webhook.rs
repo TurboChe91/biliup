@@ -130,6 +130,10 @@ mod tests {
     use tokio::sync::mpsc;
 
     async fn context(endpoint: &str) -> Context {
+        context_with_config(endpoint, Config::default()).await
+    }
+
+    async fn context_with_config(endpoint: &str, config: Config) -> Context {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")
@@ -150,7 +154,7 @@ mod tests {
         let worker = Arc::new(Worker::new(
             room,
             Some(template),
-            Arc::new(RwLock::new(Config::default())),
+            Arc::new(RwLock::new(config)),
             Default::default(),
         ));
         let live = serde_json::from_value(json!({
@@ -223,6 +227,37 @@ mod tests {
             messages.try_recv().is_err(),
             "only one callback per attempt"
         );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn webhook_notifies_while_r2_protects_the_recording() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("recording.flv");
+        std::fs::write(&file, b"video").unwrap();
+        let (url, mut messages, server) =
+            receiver(StatusCode::OK, "success".into(), file.clone()).await;
+        let ctx = context_with_config(
+            &url,
+            Config {
+                r2_enabled: true,
+                ..Config::default()
+            },
+        )
+        .await;
+        let target = crate::r2::Target::new("https://example.test", "recordings", "").unwrap();
+        let task = crate::r2::new_task(&target, &file, None).await.unwrap();
+        crate::r2::queue::enqueue(ctx.pool(), &task, crate::r2::now_ms())
+            .await
+            .unwrap();
+
+        execute_postprocessor(vec![file.clone()], &ctx)
+            .await
+            .unwrap();
+
+        assert!(messages.try_recv().unwrap().1);
+        assert!(file.exists());
+        assert!(messages.try_recv().is_err());
         server.abort();
     }
 

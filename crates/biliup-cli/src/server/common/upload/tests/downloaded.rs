@@ -4,7 +4,16 @@ use crate::server::infrastructure::connection_pool::ConnectionManager;
 use crate::server::infrastructure::context::Worker;
 
 async fn context(dir: &Path, hook: Option<&str>, post: Option<Vec<HookStep>>) -> Context {
-    let base = test_context(Config::default());
+    context_with_config(dir, hook, post, Config::default()).await
+}
+
+async fn context_with_config(
+    dir: &Path,
+    hook: Option<&str>,
+    post: Option<Vec<HookStep>>,
+    config: Config,
+) -> Context {
+    let base = test_context(config.clone());
     let mut room = base.live_streamer().clone();
     room.downloaded_processor = hook.map(|run| {
         vec![HookStep::Run {
@@ -23,7 +32,7 @@ async fn context(dir: &Path, hook: Option<&str>, post: Option<Vec<HookStep>>) ->
         Arc::new(Worker::new(
             room,
             None,
-            Arc::new(std::sync::RwLock::new(Config::default())),
+            Arc::new(std::sync::RwLock::new(config)),
             Default::default(),
         )),
         pool,
@@ -177,6 +186,70 @@ async fn only_an_absent_postprocessor_gets_default_cleanup() {
             .unwrap();
         assert_eq!(video.exists(), !delete);
     }
+}
+
+#[tokio::test]
+async fn manual_r2_queue_skips_shell_postprocessor_when_automatic_upload_is_disabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let video = dir.path().join("video.mp4");
+    let marker = dir.path().join("post-ran");
+    std::fs::write(&video, b"video").unwrap();
+    let step = HookStep::Run {
+        run: format!("{} > \"{}\"", echo("ran"), marker.display()),
+        json: false,
+    };
+    let ctx = context(dir.path(), None, Some(vec![step])).await;
+    let target = crate::r2::Target::new("https://example.test", "recordings", "").unwrap();
+    let task = crate::r2::new_task(&target, &video, None).await.unwrap();
+    crate::r2::queue::enqueue(ctx.pool(), &task, crate::r2::now_ms())
+        .await
+        .unwrap();
+
+    execute_postprocessor(vec![video.clone()], &ctx)
+        .await
+        .unwrap();
+
+    assert!(!marker.exists());
+    assert!(video.exists());
+}
+
+#[tokio::test]
+async fn explicit_r2_rm_defers_cleanup_until_success() {
+    let dir = tempfile::tempdir().unwrap();
+    let video = dir.path().join("video.mp4");
+    std::fs::write(&video, b"video").unwrap();
+    let ctx = context_with_config(
+        dir.path(),
+        None,
+        Some(vec![HookStep::Remove("rm".into())]),
+        Config {
+            r2_enabled: true,
+            retention_hours: 0,
+            ..Config::default()
+        },
+    )
+    .await;
+    sqlx::query("INSERT INTO segments (session_id, path, container, state, start_ms) VALUES (1, ?, 'mp4', 'finished', 0)")
+        .bind(video.to_str().unwrap())
+        .execute(ctx.pool())
+        .await
+        .unwrap();
+    let target = crate::r2::Target::new("https://example.test", "recordings", "").unwrap();
+    let task = crate::r2::new_task(&target, &video, Some(1)).await.unwrap();
+    crate::r2::queue::enqueue(ctx.pool(), &task, crate::r2::now_ms())
+        .await
+        .unwrap();
+
+    execute_postprocessor(vec![video.clone()], &ctx)
+        .await
+        .unwrap();
+
+    let state: String = sqlx::query_scalar("SELECT state FROM segments")
+        .fetch_one(ctx.pool())
+        .await
+        .unwrap();
+    assert_eq!(state, "pending_delete");
+    assert!(video.exists());
 }
 
 #[tokio::test]

@@ -35,6 +35,7 @@ pub async fn apply_config(
 ) -> Result<Config, ApplyConfigError> {
     let mut new_config = new_config;
     new_config.normalize_segment_limits();
+    crate::r2::Target::configured(&new_config).map_err(ApplyConfigError::Invalid)?;
     new_config
         .validate_segment_limits()
         .map_err(|error| ApplyConfigError::Invalid(error.current_context().to_string()))?;

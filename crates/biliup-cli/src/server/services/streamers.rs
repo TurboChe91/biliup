@@ -236,6 +236,7 @@ mod tests {
         let services = ServiceRegister {
             upload_observations: managers.upload_observations(),
             room_cover_refresh: None,
+            r2_worker: crate::r2::worker::Worker::spawn(pool.clone(), config.clone()),
             renders: Arc::new(crate::server::workbench::renders::RenderJobs::new(
                 pool.clone(),
                 dir.path().join("renders"),

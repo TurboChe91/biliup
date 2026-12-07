@@ -8,8 +8,8 @@
 //! - [`pin`] / [`unpin`]：给标记、切片等按场次时间区间登记引用，换算成分段的 `pin_count`；
 //! - [`moved`]：后处理 `mv` 之后，关键帧索引跟着搬，分段的路径跟着改。
 //!
-//! 不在 `segments` 里的文件（工作台不支持的容器、升级前录的旧文件）一律按原来的方式立即删，
-//! 清理任务和水位兜底也只处理有 `segments` 记录的文件。
+//! 等待上传 R2 的源文件受持久保护，手动删除、保留期清理和水位兜底都跳过。其他不在 `segments`
+//! 里的文件仍立即删，清理任务和水位兜底只处理有 `segments` 记录的文件。
 
 use super::recorder::now_ms;
 use super::{index, segment_path};
@@ -92,16 +92,17 @@ async fn remove_processed_sources(pool: &ConnectionPool, output: &Path) -> io::R
                 OR EXISTS(SELECT 1 FROM editor_sources r JOIN segments g ON g.id=r.segment_id WHERE g.path=?1)",
         )
         .bind(&source).bind(&output).fetch_one(pool).await.map_err(io::Error::other)?;
-        if shared {
+        let source = Path::new(&source);
+        if shared || r2_protected(pool, source).await.map_err(io::Error::other)? {
             continue;
         }
-        info!(path = %source, "清理分段处理的原片或中间文件");
-        match tokio::fs::remove_file(&source).await {
+        info!(path = %source.display(), "清理分段处理的原片或中间文件");
+        match tokio::fs::remove_file(source).await {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
-        remove_index(Path::new(&source));
+        remove_index(source);
     }
     sqlx::query("DELETE FROM processed_video_sources WHERE output_path = ?")
         .bind(&output)
@@ -184,6 +185,32 @@ async fn tracked(pool: &ConnectionPool, path: &Path) -> sqlx::Result<Option<Trac
     .await
 }
 
+/// 调用方持有 MEDIA_LIFECYCLE 与数据库的文件生命周期锁。
+/// 登记的弹幕即使单独传给 rm/mv 也随视频保留。
+pub(crate) async fn r2_protected(pool: &ConnectionPool, path: &Path) -> sqlx::Result<bool> {
+    if crate::r2::protected(pool, path).await? {
+        return Ok(true);
+    }
+    if !path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("xml"))
+    {
+        return Ok(false);
+    }
+    let videos: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT path FROM segments WHERE danmaku_path = ? AND state != 'deleted'",
+    )
+    .bind(path_string(path))
+    .fetch_all(pool)
+    .await?;
+    for video in videos {
+        if crate::r2::protected(pool, Path::new(&video)).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// 删除点：删掉 `paths`（视频与弹幕文件混在一起，与后处理拿到的列表相同）。
 ///
 /// 工作台记录的分段在被引用、场次保留期内或 `keep_for_ms > 0` 时推迟删除，同一批里它的弹幕文件
@@ -192,6 +219,7 @@ async fn tracked(pool: &ConnectionPool, path: &Path) -> sqlx::Result<Option<Trac
 /// Windows 共享锁只推迟对应分段；处理完其他分段仍向调用方报告错误。
 pub async fn remove(retention: &Retention, paths: &[&Path]) -> io::Result<Vec<Disposal>> {
     let _lifecycle = MEDIA_LIFECYCLE.write().await;
+    let _file_lifecycle = crate::r2::lifecycle_lock(&retention.pool).await?;
     let now = now_ms();
     let mut outcome: Vec<Option<Disposal>> = vec![None; paths.len()];
     let mut kept_danmaku: Vec<PathBuf> = Vec::new();
@@ -201,14 +229,22 @@ pub async fn remove(retention: &Retention, paths: &[&Path]) -> io::Result<Vec<Di
             warn!(path = %path.display(), error = %e, "查询分段记录失败，保留文件并停止删除");
             io::Error::other(e)
         })?;
+        let protected = r2_protected(&retention.pool, path).await.map_err(|e| {
+            warn!(path = %path.display(), error = %e, "查询 R2 源文件保护失败，保留文件并停止删除");
+            io::Error::other(e)
+        })?;
         let Some(segment) = segment else {
+            if protected {
+                outcome[i] = Some(Disposal::Deferred);
+                kept_danmaku.extend(danmaku_in_batch(path, None, paths));
+            }
             continue;
         };
         let referenced = segment.rendering
             || segment.editing
             || segment.pin_count > 0
             || segment.retain_until.is_some_and(|t| t > now);
-        if referenced || retention.keep_for_ms > 0 {
+        if protected || referenced || retention.keep_for_ms > 0 {
             let danmaku = danmaku_in_batch(path, segment.danmaku_path.as_deref(), paths);
             defer(
                 &retention.pool,
@@ -224,9 +260,10 @@ pub async fn remove(retention: &Retention, paths: &[&Path]) -> io::Result<Vec<Di
             })?;
             info!(
                 path = %path.display(),
+                r2_protected = protected,
                 referenced,
                 keep_hours = retention.keep_for_ms / HOUR_MS,
-                "分段被引用或在保留期内，暂不删除，到期后由清理任务删除"
+                "分段受保护，暂不删除，由清理任务重试"
             );
             outcome[i] = Some(Disposal::Deferred);
             kept_danmaku.extend(danmaku);
@@ -506,9 +543,16 @@ struct Doomed {
 }
 
 /// 删一个分段的文件：视频、关键帧索引、弹幕。视频本来就不在了也算删掉；其它错误（Windows 上
-/// 文件正被读取等）返回错误，留到下一轮。
-async fn delete_segment_files(pool: &ConnectionPool, segment: &Doomed) -> io::Result<()> {
+/// 文件正被读取等）返回错误，留到下一轮。R2 仍需读取源文件时返回 `false`。
+async fn delete_segment_files(pool: &ConnectionPool, segment: &Doomed) -> io::Result<bool> {
     let video = Path::new(&segment.path);
+    if r2_protected(pool, video).await.map_err(io::Error::other)? {
+        return Ok(false);
+    }
+    let danmaku = match segment.danmaku_path.as_deref().map(Path::new) {
+        Some(path) if !r2_protected(pool, path).await.map_err(io::Error::other)? => Some(path),
+        _ => None,
+    };
     remove_processed_sources(pool, video).await?;
     match std::fs::remove_file(video) {
         Ok(()) => {}
@@ -521,16 +565,19 @@ async fn delete_segment_files(pool: &ConnectionPool, segment: &Doomed) -> io::Re
     {
         let _ = std::fs::remove_file(index_path);
     }
-    if let Some(danmaku) = &segment.danmaku_path {
+    if let Some(danmaku) = danmaku {
         let _ = std::fs::remove_file(danmaku);
     }
-    Ok(())
+    Ok(true)
 }
 
 /// 删掉到期（`delete_after` 已过）、没有引用、场次也不在保留期内的 `pending_delete` 分段，
 /// 返回删了几个。
 pub async fn sweep_pending(pool: &ConnectionPool, now: i64) -> sqlx::Result<usize> {
     let _lifecycle = MEDIA_LIFECYCLE.write().await;
+    let _file_lifecycle = crate::r2::lifecycle_lock(pool)
+        .await
+        .map_err(sqlx::Error::Io)?;
     let due: Vec<Doomed> = sqlx::query_as(
         "SELECT g.id, g.path, g.index_path, g.danmaku_path
          FROM segments g JOIN stream_sessions s ON s.id = g.session_id
@@ -554,11 +601,12 @@ pub async fn sweep_pending(pool: &ConnectionPool, now: i64) -> sqlx::Result<usiz
             continue;
         }
         match delete_segment_files(pool, segment).await {
-            Ok(()) => {
+            Ok(true) => {
                 set_deleted(pool, segment.id).await?;
                 info!(path = segment.path, "保留期已过且没有引用，已删除分段");
                 deleted += 1;
             }
+            Ok(false) => continue,
             Err(e) => warn!(path = segment.path, error = %e, "删除到期分段失败，下一轮再试"),
         }
     }
@@ -587,6 +635,9 @@ where
     F: FnMut(&Path) -> io::Result<u64>,
 {
     let _lifecycle = MEDIA_LIFECYCLE.write().await;
+    let _file_lifecycle = crate::r2::lifecycle_lock(pool)
+        .await
+        .map_err(sqlx::Error::Io)?;
     let candidates: Vec<Candidate> = sqlx::query_as(
         "SELECT g.id, g.path, g.index_path, g.danmaku_path,
                 (g.pin_count > 0 OR COALESCE(s.retain_until, 0) > ?1
@@ -628,7 +679,7 @@ where
         if space >= min_free {
             continue;
         }
-        if std::fs::metadata(video).is_err() {
+        if std::fs::metadata(video).is_err() && !r2_protected(pool, video).await? {
             set_state(pool, candidate.id, "missing").await?;
             continue;
         }
@@ -639,7 +690,7 @@ where
             danmaku_path: candidate.danmaku_path.clone(),
         };
         match delete_segment_files(pool, &doomed).await {
-            Ok(()) => {
+            Ok(true) => {
                 set_deleted(pool, candidate.id).await?;
                 warn!(
                     path = candidate.path,
@@ -651,6 +702,12 @@ where
                 deleted += 1;
                 free.clear();
             }
+            Ok(false) => warn!(
+                path = candidate.path,
+                available_mib = space / 1024 / 1024,
+                min_free_mib = min_free / 1024 / 1024,
+                "磁盘可用空间低于阈值，R2 上传尚未结束，保留源文件"
+            ),
             Err(e) => warn!(path = candidate.path, error = %e, "磁盘水位兜底删除分段失败"),
         }
     }
@@ -748,5 +805,7 @@ fn path_string(path: &Path) -> String {
     segment_path(path).to_string_lossy().into_owned()
 }
 
+#[cfg(test)]
+mod r2_tests;
 #[cfg(test)]
 mod tests;

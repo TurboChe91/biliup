@@ -180,6 +180,11 @@ impl SegmentEventProcessor {
 
         // 上一轮 process_with_upload 可能因上传失败提前返回，UActor 已 drop rx，
         // 这里挂着的 tx 是死的；丢弃后下面会重建一条新的管道。
+        if self.ctx.config().r2_enabled {
+            event.ready = Some(crate::server::core::downloader::SegmentReady(
+                settled.clone(),
+            ));
+        }
         if let Some(tx) = &self.channel
             && tx.is_closed()
         {
@@ -260,6 +265,17 @@ impl SegmentEventProcessor {
                 }
             } else {
                 let paths = crate::server::common::upload::segment_paths(&event);
+                if let Err(error) = async {
+                    crate::r2::automatic::begin_segment(&ctx, &event.prev_file_path).await?;
+                    crate::r2::automatic::ignore_segment(&ctx, &event.prev_file_path).await
+                }
+                .await
+                {
+                    failed.store(true, Ordering::Release);
+                    error!(%error,"R2 无法持久化碎片过滤结果，保留本地文件");
+                    let _ = completion.send(());
+                    return;
+                }
                 let refs: Vec<_> = paths.iter().map(std::path::PathBuf::as_path).collect();
                 let retention = Retention::without_delay(ctx.pool().clone());
                 if let Err(e) = crate::server::workbench::retention::remove(&retention, &refs).await
@@ -444,6 +460,20 @@ impl DownloadTask {
         let base_delay = Duration::from_secs(2); // 基础延迟时间（2秒）
         let max_delay = Duration::from_secs(ctx.config().delay);
         let url = ctx.live_streamer().url.clone();
+        if ctx.config().r2_enabled
+            && matches!(self.downloader, DownloaderRuntime::Sync(_))
+            && ctx
+                .config()
+                .sync_save_dir
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+        {
+            return Err(AppError::Custom(
+                "R2 上传需要本地文件；边录边传请先配置 sync_save_dir".into(),
+            )
+            .into());
+        }
+        crate::r2::automatic::register(ctx).await?;
         let mut stream = ctx.live_stream().clone();
         let filename_prefix = ctx
             .live_streamer()

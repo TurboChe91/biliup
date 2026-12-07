@@ -1,3 +1,9 @@
+# Cloudflare R2: persistent tasks. Credentials: R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY.
+#r2_enabled: true
+#r2_endpoint: https://<ACCOUNT_ID>.r2.cloudflarestorage.com
+#r2_bucket: recordings
+#r2_prefix: biliup
+
 ######### 全局录播与上传设置 #########
 #------录制与下载------#
 ### 选择全局默认的下载插件，默认为mesio。可选：

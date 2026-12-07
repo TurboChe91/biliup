@@ -138,6 +138,16 @@ pub struct Config {
     #[serde(default)]
     pub uploader: Option<String>,
 
+    /// 自动上传处理完成的录像到 Cloudflare R2；任务持久化到本机 SQLite。
+    #[serde(default)]
+    pub r2_enabled: bool,
+    #[serde(default)]
+    pub r2_endpoint: Option<String>,
+    #[serde(default)]
+    pub r2_bucket: Option<String>,
+    #[serde(default)]
+    pub r2_prefix: Option<String>,
+
     /// 投稿接口：web（默认）| app | b-cut-android
     #[serde(default)]
     pub submit_api: Option<String>,

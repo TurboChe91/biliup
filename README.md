@@ -24,6 +24,8 @@
 - **AI 与流程自动化**：大模型推荐高光片段，人工确认后切片；支持剪辑助手、命令行和 Agent skill，让你的 Agent 成为 up 主：`npx skills add biliup/biliup`。
 - **灵活部署与多机协作**：提供多种安装方式和可视化 WebUI；Fleet 控制面统一分派录制房间，节点凭票据加入，并支持多用户、三种角色分级权限。
 
+- **Cloudflare R2 上传**：处理完成的录像分段自动入队，支持手动补传、任务持久化及重启恢复；未上传成功的源文件受到保护。配置与命令见 [R2 使用说明](docs/content/docs/tutorials/r2-upload.md)。
+
 论坛：[BBS](https://bbs.biliup.rs)
 
 ## 🖥️ UI 展示

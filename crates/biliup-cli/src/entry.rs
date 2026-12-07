@@ -145,6 +145,7 @@ pub async fn dispatch(cli: Cli, log_handle: LogHandle) -> AppResult<()> {
 
     match cli.command {
         Commands::Login => login(user_cookie, proxy).await?,
+        Commands::R2Upload(args) => crate::r2::cli::run(args).await?,
         Commands::Renew => renew(user_cookie, proxy).await?,
         Commands::Upload {
             video_path,

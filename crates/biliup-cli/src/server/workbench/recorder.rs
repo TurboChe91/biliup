@@ -79,6 +79,8 @@ enum Event {
 /// 往写入任务发事件的句柄，可随意克隆；所有方法都立即返回。
 #[derive(Debug, Clone)]
 pub struct RecorderHandle {
+    r2_pool: ConnectionPool,
+    r2_session: i64,
     tx: UnboundedSender<Event>,
     index: Option<IndexTap>,
 }
@@ -130,6 +132,15 @@ impl RecorderHandle {
     }
 
     pub(crate) fn closed_at(&self, path: &Path, at: i64, mut info: ClosedSegment) {
+        if let Err(error) = crate::r2::journal::record(
+            &self.r2_pool,
+            self.r2_session,
+            path,
+            info.danmaku_path.as_deref(),
+            info.discard,
+        ) {
+            tracing::error!(%error,?path,"R2 关闭意图持久化失败，必须保留源文件并检查磁盘");
+        }
         info.danmaku_path = info.danmaku_path.as_deref().map(segment_path);
         let _ = self.tx.send(Event::Closed {
             path: segment_path(path),
@@ -149,9 +160,16 @@ impl SessionRecorder {
     /// `index`：边写边建关键帧索引的任务（进程内写盘的下载器才有），见 [`index::live::spawn`]。
     pub fn spawn(pool: ConnectionPool, target: SessionTarget, index: Option<IndexTap>) -> Self {
         let (tx, rx) = unbounded_channel();
+        let r2_pool = pool.clone();
+        let r2_session = target.session_id;
         let task = tokio::spawn(Writer::new(pool, target, index.clone()).run(rx));
         Self {
-            handle: RecorderHandle { tx, index },
+            handle: RecorderHandle {
+                tx,
+                index,
+                r2_pool,
+                r2_session,
+            },
             task,
         }
     }
