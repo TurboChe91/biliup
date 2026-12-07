@@ -502,6 +502,29 @@ async fn record_segments(
             return Ok(());
         }
 
+        if ctx.config().r2_enabled {
+            if let (Some(workbench), Some(path)) = (&workbench, &path) {
+                workbench.settled().await;
+                let event = crate::server::core::downloader::SegmentInfo::new(
+                    path.clone(),
+                    None,
+                    None,
+                    next_seq as usize,
+                );
+                let steps = ctx
+                    .live_streamer()
+                    .segment_processor
+                    .clone()
+                    .unwrap_or_default();
+                crate::server::common::upload::pipeline_upload_videos(
+                    futures::stream::iter([event]),
+                    &steps,
+                    ctx,
+                    |path| async move { Ok(biliup::bilibili::Video::new(&path.to_string_lossy())) },
+                )
+                .await?;
+            }
+        }
         pending.push_back(PendingSegment {
             seq: next_seq,
             file: path,

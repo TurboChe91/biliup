@@ -54,6 +54,7 @@ pub struct ServiceRegister {
     pub douyu_keeper: Arc<DouyuCookieKeeper>,
     /// 房间封面的后台刷新任务，与服务一起停止。
     pub room_cover_refresh: Option<Arc<tokio::task::JoinHandle<()>>>,
+    pub(crate) r2_worker: Arc<crate::r2::worker::Worker>,
 }
 
 /// 简单的服务容器，负责管理API端点通过axum扩展获取的各种服务
@@ -109,6 +110,10 @@ impl ServiceRegister {
 
         info!("feature services successfully initialized!");
         let managers = Arc::new(download_manager);
+        if let Err(error) = crate::r2::automatic::recover(&pool).await {
+            tracing::error!(%error,"R2 启动核对失败，已保留意图与源文件，请检查数据库和 --status");
+        }
+        let r2_worker = crate::r2::worker::Worker::spawn(pool.clone(), config.clone());
         let room_cover_refresh = Some(Arc::new(spawn_room_cover_refresh(&managers, pool.clone())));
         ServiceRegister {
             clips,
@@ -117,6 +122,7 @@ impl ServiceRegister {
             upload_observations,
             douyu_keeper,
             room_cover_refresh,
+            r2_worker,
             pool,
             managers,
             config: config.clone(),
@@ -142,6 +148,7 @@ impl ServiceRegister {
     }
 
     pub async fn cleanup(&self) {
+        self.r2_worker.stop();
         if let Some(task) = &self.room_cover_refresh {
             task.abort();
         }

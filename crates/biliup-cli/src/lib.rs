@@ -2,6 +2,7 @@ pub mod cli;
 pub mod downloader;
 pub mod entry;
 pub mod node_cli;
+pub mod r2;
 pub mod season_cli;
 pub mod server;
 pub mod tools;

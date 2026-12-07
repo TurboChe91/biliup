@@ -123,7 +123,7 @@ where
     // A session hook must still run when login fails. Initialize only when the
     // processed file list is ready to upload.
     let upload_context = tokio::sync::OnceCell::new();
-    if !super::downloaded::configured(ctx) {
+    if !ctx.config().r2_enabled && !super::downloaded::configured(ctx) {
         let context =
             initialize_upload_context(&ctx.config(), ctx.stateless_client(), upload_config).await?;
         let _ = upload_context.set(context);
@@ -358,6 +358,17 @@ async fn update_processed_path(
     replaced: &[PathBuf],
     danmaku: Option<&Path>,
 ) -> AppResult<()> {
+    commit_processed_file(ctx.pool(), ctx.id(), from, to, replaced, danmaku).await
+}
+
+pub(crate) async fn commit_processed_file(
+    pool: &sqlx::SqlitePool,
+    session_id: i64,
+    from: &Path,
+    to: &Path,
+    replaced: &[PathBuf],
+    danmaku: Option<&Path>,
+) -> AppResult<()> {
     use crate::server::workbench::{index, segment_path};
     let _lifecycle = crate::server::workbench::retention::MEDIA_LIFECYCLE
         .write()
@@ -366,18 +377,18 @@ async fn update_processed_path(
     let to_path = segment_path(to);
     let to = to_path.to_string_lossy().into_owned();
     let bytes = std::fs::metadata(&to_path).ok().map(|m| m.len() as i64);
-    let mut tx = ctx.pool().begin().await.change_context(AppError::Unknown)?;
+    let mut tx = pool.begin().await.change_context(AppError::Unknown)?;
     crate::server::workbench::retention::record_processed_sources(&mut tx, &to_path, replaced)
         .await
         .change_context(AppError::Unknown)?;
     sqlx::query("UPDATE segments SET path = ?, bytes = ?, index_path = NULL, danmaku_path = COALESCE(danmaku_path, ?) WHERE session_id = ? AND path = ?")
         .bind(&to).bind(bytes)
         .bind(danmaku.map(|path| segment_path(path).to_string_lossy().into_owned()))
-        .bind(ctx.id()).bind(&from).execute(&mut *tx).await
+        .bind(session_id).bind(&from).execute(&mut *tx).await
         .change_context(AppError::Unknown)?;
     sqlx::query("UPDATE filelist SET file = ? WHERE session_id = ? AND file = ?")
         .bind(&to)
-        .bind(ctx.id())
+        .bind(session_id)
         .bind(&from)
         .execute(&mut *tx)
         .await
@@ -386,7 +397,7 @@ async fn update_processed_path(
     // An async inspector insert could finish after this update and resurrect a
     // stale raw path in the file list.
     sqlx::query("INSERT INTO filelist (file, session_id) SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM filelist WHERE file = ? AND session_id = ?)")
-        .bind(&to).bind(ctx.id()).bind(&to).bind(ctx.id()).execute(&mut *tx).await
+        .bind(&to).bind(session_id).bind(&to).bind(session_id).execute(&mut *tx).await
         .change_context(AppError::Unknown)?;
     tx.commit().await.change_context(AppError::Unknown)?;
     // Transcoding changes byte offsets. Rebuild only after the recorder's
@@ -398,16 +409,15 @@ async fn update_processed_path(
             .into_owned();
         sqlx::query("UPDATE segments SET index_path = ? WHERE session_id = ? AND path = ?")
             .bind(index_path)
-            .bind(ctx.id())
+            .bind(session_id)
             .bind(to)
-            .execute(ctx.pool())
+            .execute(pool)
             .await
             .change_context(AppError::Unknown)?;
     }
     Ok(())
 }
 
-/// 逐段跑 segment_processor 再交给 `upload` 上传
 pub(crate) async fn pipeline_upload_videos<S, U, Fut>(
     rx: S,
     segment_processors: &[HookStep],
@@ -431,6 +441,7 @@ where
         if let Some(ready) = event.ready.take() {
             ready.0.await;
         }
+        crate::r2::automatic::begin_segment(ctx, &event.prev_file_path).await?;
         let config = ctx.config();
         let override_cfg = &ctx.live_streamer().override_cfg;
         let protect =
@@ -557,6 +568,7 @@ where
             }
         }
         if filtered_after_mask {
+            crate::r2::automatic::ignore_segment(ctx, &original).await?;
             // Size filtering still suppresses upload/postprocessors. Apply it
             // only after masking so retention pins never preserve an unmasked
             // original indefinitely. Retention decides whether to delete or keep
@@ -580,8 +592,10 @@ where
         }
 
         if deferred {
+            crate::r2::automatic::accepted(ctx, &original, &paths).await?;
             prepared.push(super::downloaded::HookFile::from_paths(paths));
         } else {
+            crate::r2::automatic::prepared(ctx, &original, &paths).await?;
             upload_prepared(paths, &upload, &mut uploaded).await;
         }
         if let Some(task) = TaskObservation::current() {
@@ -591,6 +605,11 @@ where
 
     if deferred {
         let prepared = super::downloaded::run(prepared, ctx).await?;
+        crate::r2::automatic::prepared_batch(
+            ctx,
+            &prepared.iter().map(|f| f.video.clone()).collect::<Vec<_>>(),
+        )
+        .await?;
         // Shell results may reorder, merge or split videos. Do not infer segment
         // ownership from positions in the returned list; preserve indexed sources.
         // Native remux/render already updates exact source mappings above.
@@ -1245,21 +1264,44 @@ pub async fn execute_postprocessor(video_paths: Vec<PathBuf>, ctx: &Context) -> 
     // Like the Python handler, callbacks gate all file operations, regardless
     // of their position in the postprocessor list (including after an rm).
     super::webhook::notify(ctx, None).await?;
-    if video_paths.is_empty() {
+    let config = ctx.config();
+    let configured = ctx.live_streamer().postprocessor.as_deref();
+    if video_paths.is_empty() || (config.r2_enabled && configured.is_none()) {
         return Ok(());
     }
     let default = [HookStep::Remove("rm".into())];
-    let processor: Vec<_> = ctx
-        .live_streamer()
-        .postprocessor
-        .as_deref()
+    let processor: Vec<_> = configured
         .unwrap_or(&default)
         .iter()
         .filter(|step| !matches!(step, HookStep::Webhook { .. }))
         .cloned()
         .collect();
+    if processor.is_empty() {
+        return Ok(());
+    }
     let paths: Vec<&Path> = video_paths.iter().map(|p| p.as_path()).collect();
-    let retention = Retention::after_upload(ctx.pool().clone(), &ctx.config());
+    let explicit_rm = configured.is_some()
+        && processor
+            .iter()
+            .all(|step| matches!(step, HookStep::Remove(cmd) if cmd == "rm"));
+    if !explicit_rm {
+        use crate::server::workbench::retention::{MEDIA_LIFECYCLE, r2_protected};
+
+        let _lifecycle = MEDIA_LIFECYCLE.write().await;
+        let _file_lifecycle = crate::r2::lifecycle_lock(ctx.pool())
+            .await
+            .change_context(AppError::Unknown)?;
+        for path in &paths {
+            if r2_protected(ctx.pool(), path)
+                .await
+                .change_context(AppError::Unknown)?
+            {
+                info!(?path, "R2 上传尚未结束，保留本地文件并跳过本次后处理");
+                return Ok(());
+            }
+        }
+    }
+    let retention = Retention::after_upload(ctx.pool().clone(), &config);
     process_video(&paths, &processor, Some(&retention)).await?;
     Ok(())
 }

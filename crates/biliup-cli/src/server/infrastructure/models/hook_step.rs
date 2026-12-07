@@ -105,8 +105,8 @@ impl HookStep {
         self.execute_with_retention(video_paths, None).await
     }
 
-    /// 同 [`Self::execute`]；给了 `retention` 时 `rm` 对切片工作台记录的分段按引用与保留期推迟删除，
-    /// `mv` 之后更新分段的路径（见 [`retention`]）。
+    /// 同 [`Self::execute`]；给了 `retention` 时 `rm` 按引用、保留期和 R2 上传状态推迟删除，
+    /// `mv` 也检查 R2 保护，移动后更新分段路径（见 [`retention`]）。
     pub async fn execute_with_retention(
         &self,
         video_paths: &[&Path],
@@ -114,6 +114,26 @@ impl HookStep {
     ) -> AppResult<()> {
         match self {
             HookStep::Run { run, .. } => {
+                let _r2_guard = if let Some(retention) = retention {
+                    let local = retention::MEDIA_LIFECYCLE.write().await;
+                    let disk = crate::r2::lifecycle_lock(&retention.pool)
+                        .await
+                        .change_context(AppError::Unknown)?;
+                    for path in video_paths {
+                        if retention::r2_protected(&retention.pool, path)
+                            .await
+                            .change_context(AppError::Unknown)?
+                        {
+                            bail!(AppError::Custom(
+                                "R2 文件尚未完成上传，禁止运行可能删除或改写源文件的后处理脚本"
+                                    .into()
+                            ));
+                        }
+                    }
+                    Some((local, disk))
+                } else {
+                    None
+                };
                 // 执行自定义命令
                 let paths: Vec<String> = video_paths
                     .iter()
@@ -518,6 +538,33 @@ impl HookStep {
         pool: Option<&ConnectionPool>,
     ) -> AppResult<()> {
         let target_path = Path::new(target_dir);
+        let _lifecycle = match pool {
+            Some(pool) => {
+                let guard = retention::MEDIA_LIFECYCLE.write().await;
+                let file_guard = crate::r2::lifecycle_lock(pool)
+                    .await
+                    .change_context(AppError::Unknown)?;
+                for source in video_paths {
+                    let name = source
+                        .file_name()
+                        .ok_or_else(|| AppError::Custom("Invalid file name".into()))?;
+                    let destination = target_path.join(name);
+                    for path in [*source, destination.as_path()] {
+                        if retention::r2_protected(pool, path)
+                            .await
+                            .change_context(AppError::Unknown)?
+                        {
+                            bail!(AppError::Custom(format!(
+                                "R2 上传尚未结束，无法移动或覆盖受保护的文件：{}",
+                                path.display()
+                            )));
+                        }
+                    }
+                }
+                Some((guard, file_guard))
+            }
+            None => None,
+        };
 
         if !target_path.exists() {
             fs::create_dir_all(target_path)

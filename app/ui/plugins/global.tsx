@@ -361,6 +361,10 @@ const Global: React.FC<Props> = ({ disabled }) => {
       {/* 全局上传 */}
       <div className={styles.frameUpload}>
         <SectionTitle icon={<IconUpload size="small" />} title="全局上传设置" />
+        <Form.Switch field="r2_enabled" label="自动上传到 Cloudflare R2" extraText="分段处理完成后入队；任务保存在本机数据库，重启自动恢复。默认保留本地视频。" />
+        <Form.Input field="r2_endpoint" label="R2 S3 Endpoint" placeholder="https://<ACCOUNT_ID>.r2.cloudflarestorage.com" style={{ width: '100%' }} />
+        <Form.Input field="r2_bucket" label="R2 Bucket" placeholder="recordings" style={{ width: '100%' }} />
+        <Form.Input field="r2_prefix" label="R2 对象前缀" placeholder="biliup" extraText="密钥在服务器环境变量 R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY 中设置。已有任务保留入队时的目标；关闭开关会暂停队列。手动补传与状态查询见 biliup r2-upload --help。" style={{ width: '100%' }} />
 
         <Form.Select
           field="submit_api"
